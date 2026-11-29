@@ -466,19 +466,177 @@ export function solvePortfolio(facelets, nodesPerVariant, maxLen = 22) {
   return { moves: best, bestLen, variant: bestVariant };
 }
 
+// ---------------------------------------------------------------- G1 ball
+// The G1 ball: every G1 state within `radius` G1 moves of solved, by BFS.
+// A G1 state is keyed by (URFtoDLF, URtoDF, FRtoBR, parity) — a bijection on
+// G1 (20160 * 20160 * 11880 * 2 = |G1|). Stored in an open-addressing hash
+// table (key -> distance), built once and shared by all cubes and variants.
+// Radius 8: 5,068,603 states. The ball turns the phase-2 search into a
+// hash lookup: a forward phase-1 path ending in the ball is a solution whose
+// length is (forward depth + ball distance).
+const g1key = (urf, urd, fr, parity) => ((urf * 20160 + urd) * 11880 + fr) * 2 + parity;
+class G1Ball {
+  constructor(bits) {
+    this.size = 1 << bits; this.mask = this.size - 1;
+    this.keys = new Float64Array(this.size).fill(-1);
+    this.dist = new Uint8Array(this.size);
+    this.count = 0;
+  }
+  hash(k) {
+    const lo = k >>> 0, hi = (k / 4294967296) | 0;
+    let h = Math.imul(lo ^ hi, 2654435761) >>> 0;
+    h ^= h >>> 16; h = Math.imul(h, 2246822519) >>> 0; h ^= h >>> 13;
+    return h & this.mask;
+  }
+  get(k) {
+    let i = this.hash(k);
+    for (;;) { const kk = this.keys[i]; if (kk === -1) return -1; if (kk === k) return this.dist[i]; i = (i + 1) & this.mask; }
+  }
+  set(k, d) {
+    let i = this.hash(k);
+    for (;;) { const kk = this.keys[i]; if (kk === -1) { this.keys[i] = k; this.dist[i] = d; this.count++; return true; } if (kk === k) return false; i = (i + 1) & this.mask; }
+  }
+}
+function buildBall(radius) {
+  const ball = new G1Ball(24);
+  const q = new Float64Array(1 << 23);
+  let head = 0, tail = 0;
+  ball.set(0, 0); q[tail++] = 0;
+  while (head < tail) {
+    const k = q[head++];
+    const d = ball.get(k);
+    if (d >= radius) continue;
+    const parity = k % 2; let t = (k - parity) / 2;
+    const fr = t % 11880; t = (t - fr) / 11880;
+    const urd = t % 20160; const urf = (t - urd) / 20160;
+    for (const m of MOVES2) {
+      const nk = g1key(T.URFtoDLF[urf * 18 + m], T.URtoDF[urd * 18 + m], T.FRtoBR[fr * 18 + m], PARITY_MOVE[parity][m]);
+      if (ball.set(nk, d + 1)) q[tail++] = nk;
+    }
+  }
+  return ball;
+}
+
+// ---------------------------------------------------------------- sandwich
+// G1-sandwich search for one cube: forward phase-1 DFS (pruned by the
+// sliceTwist/sliceFlip tables), and at every node whose state is in G1,
+// look the state up in the ball. Total length = forward depth + ball
+// distance. Returns the shortest solution found with forward depth <=
+// maxDepth, or null. Node budget is a fixed count (deterministic).
+function sandwichSolve(cube, maxDepth, ball, nodeBudget) {
+  const flip0 = coord.flip.get(cube), twist0 = coord.twist.get(cube);
+  const frtobr0 = coord.FRtoBR.get(cube), slice0 = (frtobr0 / 24) | 0;
+  const urftodlf0 = coord.URFtoDLF.get(cube);
+  const urtoul0 = coord.URtoUL.get(cube), ubtodf0 = coord.UBtoDF.get(cube);
+  const parity0 = cornerParity(cube);
+  const d1 = (flip, twist, slice) => Math.max(T.sliceFlip[N.slice * flip + slice], T.sliceTwist[N.slice * twist + slice]);
+  const path = new Int8Array(64);
+  let best = null, bestLen = 99, nodes = 0, stop = false;
+  function descend(urf, urd, fr, parity, dist) {
+    const out = [];
+    let cur = { urf, urd, fr, parity }, d = dist;
+    while (d > 0) {
+      let found = false;
+      for (const m of MOVES2) {
+        const n = { urf: T.URFtoDLF[cur.urf * 18 + m], urd: T.URtoDF[cur.urd * 18 + m], fr: T.FRtoBR[cur.fr * 18 + m], parity: PARITY_MOVE[cur.parity][m] };
+        if (ball.get(g1key(n.urf, n.urd, n.fr, n.parity)) === d - 1) { out.push(m); cur = n; d--; found = true; break; }
+      }
+      if (!found) return null;
+    }
+    return out;
+  }
+  function checkG1(d) {
+    let urftodlf = urftodlf0, frtobr = frtobr0, parity = parity0, urtoul = urtoul0, ubtodf = ubtodf0;
+    for (let i = 0; i < d; i++) {
+      const m = path[i];
+      urftodlf = T.URFtoDLF[urftodlf * 18 + m];
+      frtobr = T.FRtoBR[frtobr * 18 + m];
+      parity = PARITY_MOVE[parity][m];
+      urtoul = T.URtoUL[urtoul * 18 + m];
+      ubtodf = T.UBtoDF[ubtodf * 18 + m];
+    }
+    const urtodf = T.merge[urtoul * 336 + ubtodf];
+    const b = ball.get(g1key(urftodlf, urtodf, frtobr, parity));
+    if (b >= 0 && d + b < bestLen) {
+      const suffix = descend(urftodlf, urtodf, frtobr, parity, b);
+      if (suffix) { best = [...path.subarray(0, d), ...suffix]; bestLen = d + b; }
+    }
+  }
+  function dfs(d, togo, flip, twist, slice, last) {
+    if (++nodes > nodeBudget) { stop = true; return; }
+    const h1 = d1(flip, twist, slice);
+    if (h1 === 0) checkG1(d);
+    if (togo === 0 || stop) return;
+    if (h1 > togo) return;
+    const next = NEXT1[last];
+    for (let k = 0; k < next.length; k++) {
+      const m = next[k];
+      path[d] = m;
+      dfs(d + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0, (m / 3) | 0);
+      if (stop) return;
+    }
+  }
+  dfs(0, maxDepth, flip0, twist0, slice0, 6);
+  return { moves: best, len: bestLen, nodes };
+}
+
+// Solve one facelet string with the sandwich portfolio: the cube itself, its
+// inverse, and two other U/D axes (R up, F up). Variants are tried in order
+// and the search stops early once a solution of length <= `stopLen` is found
+// (17 is optimal for 17/18-move scrambles and at most 2 over for 16-move
+// ones). Falls back to the two-phase portfolio if the sandwich finds nothing
+// for a cube, so every instance is always answered.
+function solveSandwichPortfolio(facelets, ball, maxDepth, stopLen) {
+  const orig = parseFacelets(facelets);
+  if (!orig) return { moves: null, bestLen: 99, variant: 'parse-fail' };
+  let best = null, bestLen = 99, bestVariant = '';
+  const consider = (moves, variant) => {
+    if (!moves) return;
+    const test = parseFacelets(facelets);
+    test.apply(moves);
+    if (test.solved() && moves.length < bestLen) { best = moves; bestLen = moves.length; bestVariant = variant; }
+  };
+  const NODES = 200000000; // per-variant node budget (deterministic); depth-12 searches need ~13M, so this never binds in practice
+  consider(sandwichSolve(orig, maxDepth, ball, NODES).moves, 'orig');
+  if (bestLen > stopLen) {
+    const r = sandwichSolve(invertCube(orig), maxDepth, ball, NODES);
+    if (r.moves) consider(invertMoves(r.moves), 'inv');
+  }
+  if (bestLen > stopLen) {
+    const rots = allRotations();
+    const pick = {};
+    for (const r of rots) if (!pick[r.face]) pick[r.face] = r;
+    for (const face of [1, 2]) {
+      if (bestLen <= stopLen) break;
+      const ax = pick[face];
+      const t = axisTransform(facelets, ax.perm, ax.signs);
+      const c2 = parseFacelets(t.str);
+      if (!c2) continue;
+      const r = sandwichSolve(c2, maxDepth, ball, NODES);
+      if (r.moves) consider(r.moves.map((m) => { const f = (m / 3) | 0, p = m % 3; return t.moveMap[f] * 3 + p; }), 'axis' + FACES[face]);
+    }
+  }
+  if (!best) {
+    // Fallback: the two-phase portfolio (v1), so the instance is answered.
+    const r = solvePortfolio(facelets, 12000000);
+    if (r.moves) consider(r.moves, 'twophase-' + r.variant);
+  }
+  return { moves: best, bestLen, variant: bestVariant };
+}
+
 // ---------------------------------------------------------------- driver
 // Runs only when this file is the program (not when imported for tests).
 import { pathToFileURL } from 'node:url';
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-  const NODES = 12000000; // fixed node budget per variant: deterministic, no clock, no env
   buildTables();
+  const ball = buildBall(8); // G1 ball, radius 8 (5,068,603 states)
   for (const id of readdirSync(I).sort()) {
     const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
-    const { moves } = solvePortfolio(facelets, NODES);
+    const { moves } = solveSandwichPortfolio(facelets, ball, 12, 17);
     mkdirSync(join(O, id), { recursive: true });
     writeFileSync(join(O, id, 'solution.txt'), (moves ?? []).map(moveName).join(' ') + '\n');
   }
 }
-export { buildTables, coord, T, solveCube, parseFacelets, axisTransform, allRotations, invertCube, invertMoves, Cube, moveName, NEXT1, NEXT2 };
+export { buildTables, coord, T, solveCube, parseFacelets, axisTransform, allRotations, invertCube, invertMoves, Cube, moveName, NEXT1, NEXT2, buildBall, sandwichSolve, solveSandwichPortfolio };
