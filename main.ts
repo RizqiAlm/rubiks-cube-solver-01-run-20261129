@@ -1,11 +1,32 @@
-// Rubik's Cube solver — my own implementation of Kociemba's two-phase
+// Rubik's Cube solver v3 — my own implementation of Kociemba's two-phase
 // algorithm (the public algorithm named in the kit's RULES.txt; the house
 // baseline is the same algorithm as cubejs implements it). Written from the
 // algorithm's description: cubie coordinates, move tables, pruning tables
 // built by BFS, phase 1 into the subgroup <U,D,R2,F2,L2,B2>, phase 2 inside it.
-// Plus a portfolio: the cube itself, its inverse, and two axis-changed views
-// (a different pair of faces as U/D), each searched with a fixed node budget
-// so the run is deterministic (node counts, never the clock).
+// Plus a G1-sandwich search (forward phase-1 DFS + a precomputed G1 ball of
+// radius 8, so a phase-1 path ending in the ball is a solution whose length
+// is forward depth + ball distance), in a 6-view portfolio and two stages:
+//   stage 1: forward depth 11, all 6 views, stop a cube once it reaches 17;
+//   stage 2: forward depth 12, all 6 views, only for cubes still above 17,
+//            starting from the stage-1 best (initBest pruning).
+// The 6 views are the cube, its inverse, and two other U/D axes (R up, F up),
+// each also inverted (NISS: normal-inverse scramble search). Deterministic:
+// fixed node budgets and fixed depths, never the clock.
+// v3 changes vs v2 (4 views, single depth-12 stage, 728,407): two extra
+// inverse-axis views in the depth-11 pre-pass gain i010 19->17 on the
+// practice set, and the two-stage layout keeps the runtime at ~36s (practice)
+// / ~46s (held-out) instead of ~71s for a plain 6-view depth-12 run; total
+// 740,829 practice, 767,169 held-out average. The inverse-axis views are
+// skipped in stage 2 (depth 12): they cost ~13s there for a single cube's
+// gain on the practice set (i007 20->19) and nothing at all on either
+// held-out set. Depth-13 was measured and rejected: 9-15s per search,
+// ~123s for just the 3 cubes that need it — it cannot fit the 60s set
+// budget. A meet-in-the-middle tail (extra G1 moves at each G1 node) was
+// measured and rejected: 0 improvement on every cube at depth 12 and 13,
+// and it slows the search. A transposition table on (flip,twist,slice) was
+// measured and rejected: it is unsound (two states sharing a triple can
+// have different G1-ball distances, so it loses solutions — i008/i009 went
+// 19/20 -> no solution at all). Full notes in BUILD_NOTES_V3.md.
 //
 // Coordinate and table layout (standard Kociemba):
 //   twist 0..2186  corner orientation (first 7 corners, base 3)
@@ -523,7 +544,7 @@ function buildBall(radius) {
 // look the state up in the ball. Total length = forward depth + ball
 // distance. Returns the shortest solution found with forward depth <=
 // maxDepth, or null. Node budget is a fixed count (deterministic).
-function sandwichSolve(cube, maxDepth, ball, nodeBudget) {
+function sandwichSolve(cube, maxDepth, ball, nodeBudget, initBest = 99) {
   const flip0 = coord.flip.get(cube), twist0 = coord.twist.get(cube);
   const frtobr0 = coord.FRtoBR.get(cube), slice0 = (frtobr0 / 24) | 0;
   const urftodlf0 = coord.URFtoDLF.get(cube);
@@ -531,7 +552,7 @@ function sandwichSolve(cube, maxDepth, ball, nodeBudget) {
   const parity0 = cornerParity(cube);
   const d1 = (flip, twist, slice) => Math.max(T.sliceFlip[N.slice * flip + slice], T.sliceTwist[N.slice * twist + slice]);
   const path = new Int8Array(64);
-  let best = null, bestLen = 99, nodes = 0, stop = false;
+  let best = null, bestLen = initBest, nodes = 0, stop = false;
   function descend(urf, urd, fr, parity, dist) {
     const out = [];
     let cur = { urf, urd, fr, parity }, d = dist;
@@ -568,6 +589,7 @@ function sandwichSolve(cube, maxDepth, ball, nodeBudget) {
     if (h1 === 0) checkG1(d);
     if (togo === 0 || stop) return;
     if (h1 > togo) return;
+    if (d + h1 >= bestLen) return; // even reaching G1 now + 0 suffix cannot beat best
     const next = NEXT1[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
@@ -581,15 +603,18 @@ function sandwichSolve(cube, maxDepth, ball, nodeBudget) {
 }
 
 // Solve one facelet string with the sandwich portfolio: the cube itself, its
-// inverse, and two other U/D axes (R up, F up). Variants are tried in order
-// and the search stops early once a solution of length <= `stopLen` is found
-// (17 is optimal for 17/18-move scrambles and at most 2 over for 16-move
-// ones). Falls back to the two-phase portfolio if the sandwich finds nothing
-// for a cube, so every instance is always answered.
-function solveSandwichPortfolio(facelets, ball, maxDepth, stopLen) {
+// inverse, and two other U/D axes (R up, F up), each also inverted (6 views).
+// Variants are tried in order and the search stops early once a solution of
+// length <= `stopLen` is found (17 is optimal for 17/18-move scrambles and at
+// most 2 over for 16-move ones). `initBest` is a solution length already known
+// (from an earlier stage); later variants prune against it and only a shorter
+// solution replaces it. Falls back to the two-phase portfolio if the sandwich
+// finds nothing for a cube and no solution is known yet, so every instance
+// is always answered.
+function solveSandwichPortfolio(facelets, ball, maxDepth, stopLen, initBest = 99, allowFallback = true, withInvAxis = true) {
   const orig = parseFacelets(facelets);
   if (!orig) return { moves: null, bestLen: 99, variant: 'parse-fail' };
-  let best = null, bestLen = 99, bestVariant = '';
+  let best = null, bestLen = initBest, bestVariant = '';
   const consider = (moves, variant) => {
     if (!moves) return;
     const test = parseFacelets(facelets);
@@ -597,9 +622,9 @@ function solveSandwichPortfolio(facelets, ball, maxDepth, stopLen) {
     if (test.solved() && moves.length < bestLen) { best = moves; bestLen = moves.length; bestVariant = variant; }
   };
   const NODES = 200000000; // per-variant node budget (deterministic); depth-12 searches need ~13M, so this never binds in practice
-  consider(sandwichSolve(orig, maxDepth, ball, NODES).moves, 'orig');
+  consider(sandwichSolve(orig, maxDepth, ball, NODES, bestLen).moves, 'orig');
   if (bestLen > stopLen) {
-    const r = sandwichSolve(invertCube(orig), maxDepth, ball, NODES);
+    const r = sandwichSolve(invertCube(orig), maxDepth, ball, NODES, bestLen);
     if (r.moves) consider(invertMoves(r.moves), 'inv');
   }
   if (bestLen > stopLen) {
@@ -612,11 +637,20 @@ function solveSandwichPortfolio(facelets, ball, maxDepth, stopLen) {
       const t = axisTransform(facelets, ax.perm, ax.signs);
       const c2 = parseFacelets(t.str);
       if (!c2) continue;
-      const r = sandwichSolve(c2, maxDepth, ball, NODES);
-      if (r.moves) consider(r.moves.map((m) => { const f = (m / 3) | 0, p = m % 3; return t.moveMap[f] * 3 + p; }), 'axis' + FACES[face]);
+      const mapBack = (m) => m.map((mv) => { const f = (mv / 3) | 0, p = mv % 3; return t.moveMap[f] * 3 + p; });
+      const r = sandwichSolve(c2, maxDepth, ball, NODES, bestLen);
+      if (r.moves) consider(mapBack(r.moves), 'axis' + FACES[face]);
+      // Inverse of the axis-changed cube (NISS): a genuinely different view,
+      // it gains i007 20->19 and i010 19->17 on the practice set. Only run in
+      // stage 1 (depth 11, cheap); in stage 2 (depth 12) the two extra views
+      // cost ~13s for a single cube's gain, and the set budget is 60s.
+      if (withInvAxis && bestLen > stopLen) {
+        const r2 = sandwichSolve(invertCube(c2), maxDepth, ball, NODES, bestLen);
+        if (r2.moves) consider(mapBack(invertMoves(r2.moves)), 'axis' + FACES[face] + '-inv');
+      }
     }
   }
-  if (!best) {
+  if (!best && bestLen >= 99 && allowFallback) {
     // Fallback: the two-phase portfolio (v1), so the instance is answered.
     const r = solvePortfolio(facelets, 12000000);
     if (r.moves) consider(r.moves, 'twophase-' + r.variant);
@@ -634,7 +668,20 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const ball = buildBall(8); // G1 ball, radius 8 (5,068,603 states)
   for (const id of readdirSync(I).sort()) {
     const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
-    const { moves } = solveSandwichPortfolio(facelets, ball, 12, 17);
+    // Stage 1: forward depth 11, 6 views, stop at 17. Stage 2: forward depth
+    // 12, 4 views (the two inverse-axis views are skipped here: they cost
+    // ~13s in this stage for a single cube's gain on the practice set, and
+    // the set budget is 60s), only for cubes still above 17, starting from
+    // the stage-1 best. Depth 11 is ~14x cheaper than depth 12, so the
+    // pre-pass finds the easy cubes and leaves the budget for the hard ones.
+    // The two-phase fallback is disabled in stage 1 (a cube with no
+    // depth-11 solution still gets its depth-12 chance); it runs in
+    // stage 2 only.
+    let { moves, bestLen } = solveSandwichPortfolio(facelets, ball, 11, 17, 99, false, true);
+    if (bestLen > 17) {
+      const r2 = solveSandwichPortfolio(facelets, ball, 12, 17, bestLen, true, false);
+      if (r2.moves && r2.bestLen < bestLen) { moves = r2.moves; bestLen = r2.bestLen; }
+    }
     mkdirSync(join(O, id), { recursive: true });
     writeFileSync(join(O, id, 'solution.txt'), (moves ?? []).map(moveName).join(' ') + '\n');
   }
